@@ -65,12 +65,13 @@ def test_parse_pairs_empty():
 # ---------------------------------------------------------------------------
 
 
-def _run_cli(*args: str, expect_error: bool = False) -> subprocess.CompletedProcess:
+def _run_cli(*args: str, expect_error: bool = False, stdin: str | None = None) -> subprocess.CompletedProcess:
     """Run xyzrender CLI as a subprocess and return the result."""
     result = subprocess.run(
         [sys.executable, "-c", "from xyzrender.cli import main; main()", *args],
         capture_output=True,
         text=True,
+        input=stdin,
         timeout=30,
         check=False,
         env=_CLI_ENV,
@@ -108,6 +109,11 @@ def test_basic_render(tmp_path):
     assert result.returncode == 0
     assert out.exists()
     assert out.read_text().startswith("<?xml") or out.read_text().startswith("<svg")
+
+    piped = tmp_path / "piped.svg"
+    result = _run_cli("--no-orient", "-o", str(piped), stdin=_CAFFEINE.read_text())
+    assert result.returncode == 0, result.stderr
+    assert "viewBox=" in piped.read_text()
 
 
 def test_nci_flag_accepts_optional_type_groups(tmp_path):
@@ -206,6 +212,7 @@ def test_gif_diffuse_ts_incompatible():
 
 def test_gif_ts_manual_bonds_skip_auto_ts_load(monkeypatch, tmp_path):
     import sys
+    from collections.abc import Mapping
     from unittest.mock import patch
 
     from xyzrender import api
@@ -227,12 +234,16 @@ def test_gif_ts_manual_bonds_skip_auto_ts_load(monkeypatch, tmp_path):
 
     with (
         patch.object(api, "load", wraps=api.load) as mock_load,
-        patch.object(api, "render"),
-        patch.object(api, "render_gif"),
+        patch.object(api, "render") as mock_render,
+        patch.object(api, "render_gif") as mock_gif,
     ):
         main()
 
     assert mock_load.call_args_list[0].kwargs["ts_detect"] is False
+    assert mock_render.call_args.kwargs["ts_bonds"] == mock_gif.call_args.kwargs["ts_bonds"] == [(1, 3)]
+    definition = mock_render.call_args.kwargs["config"]
+    assert isinstance(definition, Mapping)
+    assert not {"charge", "ts_detect", "gif_ts"} & definition.keys()
 
 
 @pytest.mark.parametrize(("mode", "no_hy"), [(7, False), (0, True)])
@@ -273,9 +284,9 @@ def test_gif_vib_dispatches_options(monkeypatch, tmp_path, mode, no_hy):
     ("args", "message"),
     [
         (("--gif-vib", "-1"), "zero-based mode index"),
-        (("--gif-vib", "0", "--vib-scale", "0"), "--vib-scale must be finite and > 0"),
-        (("--gif-vib", "0", "--vib-scale", "nan"), "--vib-scale must be finite and > 0"),
-        (("--gif-vib", "0", "--vib-scale", "inf"), "--vib-scale must be finite and > 0"),
+        (("--gif-vib", "0", "--vib-scale", "0"), "vib_scale must be finite and > 0"),
+        (("--gif-vib", "0", "--vib-scale", "nan"), "vib_scale must be finite and > 0"),
+        (("--gif-vib", "0", "--vib-scale", "inf"), "vib_scale must be finite and > 0"),
         (("--gif-vib", "0", "--vib-frames", "3"), "positive multiple of 4"),
     ],
 )
@@ -314,12 +325,14 @@ def test_var_atoms_is_forwarded_to_render_gif(monkeypatch, tmp_path):
     from xyzrender import api
     from xyzrender.cli import main
 
+    trajectory = tmp_path / "variable.xyz"
+    trajectory.write_text("2\nframe 0\nH 0 0 0\nH 0 0 0.7\n3\nframe 1\nH 0 0 0\nH 0 0 0.8\nH 0 0 1.6\n")
     monkeypatch.setattr(
         sys,
         "argv",
         [
             "xyzrender",
-            str(_CAFFEINE),
+            str(trajectory),
             "--gif-trj",
             "--var-atoms",
             "-o",
@@ -333,6 +346,9 @@ def test_var_atoms_is_forwarded_to_render_gif(monkeypatch, tmp_path):
         main()
 
     assert mock_render_gif.call_args.kwargs["var_atoms"] is True
+    mol = mock_render_gif.call_args.args[0]
+    assert isinstance(mol, api.Molecule)
+    assert [len(source.data.atoms) for source in mol._trajectory_sources] == [2, 3]
 
 
 def test_variable_atom_trajectory_cli_recommends_var_atoms(monkeypatch, tmp_path, capsys):
