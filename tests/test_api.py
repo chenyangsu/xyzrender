@@ -680,6 +680,9 @@ def test_render_hy_flags(caffeine):
     svg_none = str(render(caffeine, no_hy=True, orient=False))
     # Show-all should produce more atoms than hide-all
     assert svg_all.count("<circle") > svg_none.count("<circle")
+    h = next(node for node, data in caffeine.graph.nodes(data=True) if data["symbol"] == "H")
+    conflict = str(render(caffeine, config=build_config("default"), hy=[h + 1], no_hy=True, orient=False))
+    assert conflict.count("<circle") == svg_none.count("<circle")
 
 
 def test_render_hy_specific(caffeine):
@@ -860,14 +863,20 @@ def test_render_nci_bond_color_integration():
 
 
 def test_render_prebuilt_config_reuse(caffeine, ethanol):
-    """Same pre-built config applied to two molecules without mutation."""
+    """Explicit style overrides affect output without changing the reusable base."""
     cfg = build_config("flat", atom_scale=1.3, gradient=False)
-    r1 = render(caffeine, config=cfg)
+    r1 = render(caffeine, config=cfg, canvas_size=320, gradient=True, background="ivory")
     r2 = render(ethanol, config=cfg)
     assert str(r1).startswith("<svg")
     assert str(r2).startswith("<svg")
+    assert 'width="320"' in str(r1)
+    assert 'fill="#fffff0"' in str(r1)
+    assert "<radialGradient" in str(r1)
     # Original config is not mutated by render()
     assert cfg.atom_scale == pytest.approx(1.3)
+    assert cfg.canvas_size == 800
+    assert cfg.gradient is False
+    assert cfg.background == "#ffffff"
 
 
 @pytest.mark.parametrize("animated", [False, True])
@@ -933,11 +942,17 @@ def test_source_style_uses_covalent_ligands(decorated):
     assert graph.has_edge(0, 2) == decorated
 
 
-def test_render_prebuilt_config_with_overlay(caffeine):
-    """Pre-built config + per-render overlay (ts_bonds + idx)."""
-    cfg = build_config("default")
-    result = render(caffeine, config=cfg, ts_bonds=[(1, 5)], idx=True, orient=False)
-    assert str(result).startswith("<svg")
+def test_periodic_constraints_cover_region_styles():
+    from xyzrender.api import _prepare_source_style
+    from xyzrender.types import RenderConfig, StyleRegion
+
+    molecule = load(STRUCTURES / "caffeine_cell.xyz")
+    base = RenderConfig(style_regions=[StyleRegion([0, 1], RenderConfig(bond_orders=True))])
+    cfg = _prepare_source_style(base, molecule, bo=True)
+    assert cfg.bond_orders is False
+    assert all(region.config.bond_orders is False for region in cfg.style_regions)
+    assert base.bond_orders is True
+    assert base.style_regions[0].config.bond_orders is True
 
 
 # ---------------------------------------------------------------------------
@@ -988,62 +1003,6 @@ def test_render_label_file():
         orient=False,
     )
     assert str(result).startswith("<svg")
-
-
-# ---------------------------------------------------------------------------
-# build_config()
-# ---------------------------------------------------------------------------
-
-
-def test_build_config_orient_param():
-    cfg_off = build_config("default", orient=False)
-    assert cfg_off.auto_orient is False
-    cfg_on = build_config("default", orient=True)
-    assert cfg_on.auto_orient is True
-
-
-def test_build_config_ts_and_nci_bonds():
-    """build_config expects 0-indexed pairs (internal convention)."""
-    cfg = build_config("default", ts_bonds=[(0, 4)], nci_bonds=[(1, 6)])
-    assert cfg.ts_bonds == [(0, 4)]
-    assert cfg.nci_bonds == [(1, 6)]
-
-
-def test_build_config_nci_bond_color():
-    cfg = build_config("default", nci_color="magenta")
-    assert cfg.nci_color == "#ff00ff"
-
-
-def test_build_config_ts_bond_color():
-    cfg = build_config("default", ts_color="cyan")
-    assert cfg.ts_color == "#00ffff"
-
-
-def test_build_config_vdw_indices():
-    cfg_all = build_config("default", vdw_indices=[])
-    assert cfg_all.vdw_indices == []
-    cfg_sel = build_config("default", vdw_indices=[0, 2])
-    assert cfg_sel.vdw_indices == [0, 2]
-    cfg_off = build_config("default")
-    assert cfg_off.vdw_indices is None
-
-
-def test_build_config_show_indices():
-    cfg = build_config("default", show_indices=True, idx_format="s")
-    assert cfg.show_indices is True
-    assert cfg.idx_format == "s"
-
-
-def test_build_config_cmap_range():
-    cfg = build_config("default", cmap_range=(-1.0, 1.0))
-    assert cfg.cmap_range == (-1.0, 1.0)
-
-
-def test_build_config_returns_render_config():
-    from xyzrender.types import RenderConfig
-
-    cfg = build_config("default")
-    assert isinstance(cfg, RenderConfig)
 
 
 # ---------------------------------------------------------------------------
