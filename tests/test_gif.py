@@ -10,6 +10,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from xyzrender.types import RenderConfig
+
 STRUCTURES = Path(__file__).parent.parent / "examples" / "structures"
 
 
@@ -146,21 +148,21 @@ def test_trajectory_orientation_uses_matching_frame(tmp_path, monkeypatch):
 def test_rotation_axis_single():
     from xyzrender.gif import _rotation_axis
 
-    ax, sign = _rotation_axis("x")
+    ax, sign = _rotation_axis("x", lattice=None)
     assert np.allclose(ax, [1, 0, 0])
     assert sign == 1.0
 
-    ax, sign = _rotation_axis("y")
+    ax, sign = _rotation_axis("y", lattice=None)
     assert np.allclose(ax, [0, 1, 0])
 
-    ax, sign = _rotation_axis("z")
+    ax, sign = _rotation_axis("z", lattice=None)
     assert np.allclose(ax, [0, 0, 1])
 
 
 def test_rotation_axis_negative():
     from xyzrender.gif import _rotation_axis
 
-    ax, sign = _rotation_axis("-y")
+    ax, sign = _rotation_axis("-y", lattice=None)
     assert np.allclose(ax, [0, 1, 0])
     assert sign == -1.0
 
@@ -168,28 +170,28 @@ def test_rotation_axis_negative():
 def test_rotation_axis_diagonal():
     from xyzrender.gif import _rotation_axis
 
-    ax, _sign = _rotation_axis("xy")
+    ax, _sign = _rotation_axis("xy", lattice=None)
     assert np.allclose(np.linalg.norm(ax), 1.0)
     assert ax[2] == pytest.approx(0.0)
 
-    ax2, _ = _rotation_axis("yx")
+    ax2, _ = _rotation_axis("yx", lattice=None)
     assert not np.allclose(ax, ax2)  # different diagonal
 
 
 def test_rotation_axis_crystallographic():
     from xyzrender.gif import _rotation_axis
 
-    lat = np.eye(3) * 5.0  # cubic lattice
-    ax, _sign = _rotation_axis("111", lattice=lat)
-    assert np.allclose(np.linalg.norm(ax), 1.0)
-    assert np.allclose(ax, np.array([1, 1, 1]) / np.sqrt(3))
+    lat = np.array([[0.0, 2.0, 0.0], [-3.0, 1.0, 0.0], [0.0, 0.0, 4.0]])
+    ax, sign = _rotation_axis("-121", lattice=lat)
+    assert np.allclose(ax, np.array([-3, 2, 2]) / np.sqrt(17))
+    assert sign == -1.0
 
 
 def test_rotation_axis_crystallographic_requires_lattice():
     from xyzrender.gif import _rotation_axis
 
     with pytest.raises(ValueError, match="lattice"):
-        _rotation_axis("110")
+        _rotation_axis("110", lattice=None)
 
 
 # ---------------------------------------------------------------------------
@@ -654,18 +656,41 @@ def test_render_gif_ts_rejects_invalid_manual_bonds(tmp_path, ts_bonds):
     ("kwargs", "match"),
     [
         ({"gif_vib": -1}, "zero-based"),
+        ({"gif_rot": "1234"}, "invalid gif_rot"),
         ({"gif_vib": 0, "vib_scale": 0}, "> 0"),
         ({"gif_vib": 0, "vib_scale": float("nan")}, "finite"),
         ({"gif_vib": 0, "vib_scale": float("inf")}, "finite"),
+        ({"gif_vib": 0, "vib_frames": 0}, "multiple of 4"),
         ({"gif_vib": 0, "vib_frames": 3}, "multiple of 4"),
         ({"gif_vib": 0, "vib_frames": True}, "multiple of 4"),
+        ({"gif_diffuse": True, "overlay": "unused.xyz"}, "overlay=.*gif_rot"),
+        ({"gif_vib": 0, "only": []}, "only/exclude atom filters"),
+        ({"gif_ts": True, "exclude": [1]}, "only/exclude atom filters"),
+        ({"gif_trj": True, "only": ""}, "only/exclude atom filters"),
     ],
 )
-def test_render_gif_normal_mode_rejects_invalid_options(tmp_path, kwargs, match):
-    from xyzrender import render_gif
+def test_render_gif_rejects_invalid_options(tmp_path, monkeypatch, kwargs, match):
+    from unittest.mock import Mock
+
+    from xyzrender import load, render_gif
+    from xyzrender.gif import render_vibration_gif
+
+    unread = Mock(side_effect=AssertionError("source read before request validation"))
+    monkeypatch.setattr("xyzrender.readers.read_source", unread)
+    monkeypatch.setattr("xyzrender.readers._read_frame_sources", unread)
+    monkeypatch.setattr("graphrc.load_trajectory", unread)
+    monkeypatch.setattr("graphrc.run_vib_analysis", unread)
 
     with pytest.raises(ValueError, match=match):
         render_gif(STRUCTURES / "sn2.out", output=tmp_path / "bad.gif", **kwargs)
+    if "vib_frames" in kwargs:
+        with pytest.raises(ValueError, match=match):
+            load("unused.xyz", vibration_mode=0, vibration_frames=kwargs["vib_frames"])
+        with pytest.raises(ValueError, match=match):
+            render_vibration_gif(
+                "unused.xyz", RenderConfig(), str(tmp_path / "raw.gif"), vib_frames=kwargs["vib_frames"]
+            )
+    unread.assert_not_called()
 
 
 def test_render_trajectory_gif_trj_bonds(tmp_path):
@@ -915,7 +940,7 @@ def test_render_trajectory_frame_filters_detected_nci_types(tmp_path):
             analyzer,
             None,
             False,
-            ["hb"],
+            frozenset({"hbond", "hbond_bifurcated", "hb_pi"}),
             None,
             spool_dir=str(tmp_path),
         )
@@ -1271,29 +1296,45 @@ def test_render_gif_rot_applies_auto_align_without_overlay_kwarg(tmp_path):
         ({"gif_ts": True, "ts_bonds": []}, "_render_vibration_gif"),
         ({"gif_trj": True}, "render_trajectory_gif"),
         ({"gif_rot": True}, "_render_rotation_gif"),
-        ({"gif_diffuse": True}, "_render_diffuse_gif"),
+        ({"gif_diffuse": True, "gif_rot": "-121", "diffuse_frames": 2}, "_render_diffuse_gif"),
     ],
     ids=["ts", "trj", "rot", "diffuse"],
 )
 def test_render_gif_loads_once(tmp_path, mode, renderer):
     from unittest.mock import patch
 
-    from xyzrender import readers, render_gif
+    from xyzrender import gif, readers, render_gif
+    from xyzrender.types import CellData, RenderConfig
 
     source = tmp_path / "charged.xyz"
     source.write_text("1\ncharge=-1 multiplicity=1\nCl 0 0 0\n" * 2)
+    config = (
+        RenderConfig(cell_data=CellData(lattice=np.array([[0.0, 2.0, 0.0], [-3.0, 1.0, 0.0], [0.0, 0.0, 4.0]])))
+        if renderer == "_render_diffuse_gif"
+        else "default"
+    )
     with (
-        patch(f"xyzrender.gif.{renderer}") as mock_render,
+        patch(
+            f"xyzrender.gif.{renderer}",
+            wraps=getattr(gif, renderer) if renderer == "_render_diffuse_gif" else None,
+        ) as mock_render,
+        patch("xyzrender.gif._parallel_render", return_value=[]) as parallel,
+        patch("xyzrender.gif._stitch_gif"),
         patch("xyzrender.readers._iter_xyz_sources", wraps=readers._iter_xyz_sources) as mock_parse,
         patch("xyzrender.readers.build_graph", wraps=readers.build_graph) as mock_build,
     ):
-        render_gif(source, **mode, output=tmp_path / "path.gif")
+        render_gif(source, **mode, config=config, output=tmp_path / "path.gif")
 
     mock_render.assert_called_once()
     mock_parse.assert_called_once()
     mock_build.assert_called_once()
     assert mock_build.call_args.kwargs["charge"] == -1
     assert mock_build.call_args.kwargs["multiplicity"] == 1
+    if renderer == "_render_diffuse_gif":
+        np.testing.assert_allclose(
+            parallel.call_args.args[0].keywords["rotation_axis"], np.array([-3, 2, 2]) / np.sqrt(17)
+        )
+        assert [item[2] for item in parallel.call_args.args[1]] == [0.0, -180.0]
 
 
 # ---------------------------------------------------------------------------
@@ -1568,6 +1609,7 @@ def test_vibration_reference_file_roundtrip(tmp_path, normal_mode):
             gif_vib=0 if normal_mode else None,
             gif_ts=not normal_mode,
             ref=reference_path,
+            reference_graph=graph,
             output=tmp_path / "first.gif",
         )
         assert reference_path.is_file()
@@ -1578,12 +1620,14 @@ def test_vibration_reference_file_roundtrip(tmp_path, normal_mode):
             gif_vib=0 if normal_mode else None,
             gif_ts=not normal_mode,
             ref=reference_path,
+            reference_graph=graph,
             orient=False,
             output=tmp_path / "second.gif",
         )
         loaded = worker.call_args.kwargs["mol"].graph
         np.testing.assert_allclose([d["position"] for _, d in loaded.nodes(data=True)], saved_positions, atol=1e-6)
         assert worker.call_args.kwargs["config"].auto_orient is False
+        assert worker.call_args.kwargs["reference_graph"] is None
 
 
 @pytest.mark.parametrize("axis_name", ["x", "y", "z", "xy", "xz", "yz", "yx", "zx", "zy"])
@@ -1605,7 +1649,7 @@ def test_rotating_camera_contains_atom_and_cell_orbits(axis_name, fixed_pivot):
     ]
     cell = CellData(np.diag([4.0, 7.0, 3.0]), np.array([22.0, 10.0, -4.0]))
     corners = cell.cell_origin + np.array(list(product((0, 1), repeat=3))) @ cell.lattice
-    axis, _sign = _rotation_axis(axis_name)
+    axis, _sign = _rotation_axis(axis_name, lattice=None)
     reference = frames[0] if fixed_pivot else None
     expected_center = (
         np.asarray(reference["positions"]).mean(axis=0)

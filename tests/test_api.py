@@ -14,6 +14,7 @@ import pytest
 
 from xyzrender import build_config, config, load, measure, render, renderer
 from xyzrender.api import Molecule, SVGResult
+from xyzrender.config import _stereocenter_hydrogens
 from xyzrender.selectors import original_index_map
 from xyzrender.types import ATOM_APPEARANCE
 
@@ -48,10 +49,12 @@ def test_load_returns_molecule(caffeine):
     assert caffeine.oriented is False
 
 
-def test_load_cube_sets_cube_data():
-    mol = load(STRUCTURES / "caffeine_homo.cube")
+@pytest.mark.parametrize("ts_detect", [False, True])
+def test_load_cube_sets_cube_data(caplog, ts_detect):
+    mol = load(STRUCTURES / "caffeine_homo.cube", ts_detect=ts_detect)
     assert mol.cube_data is not None
     assert mol.graph.number_of_nodes() > 0
+    assert ("ts_detect has no effect on cube input" in caplog.text) is ts_detect
 
 
 def test_load_cell_sets_cell_data():
@@ -117,7 +120,9 @@ def test_load_nci_detect_filters_by_group():
 
 
 def test_nci_type_groups_and_exact_names_resolve_distinctly():
-    from xyzrender.nci_filter import resolve_nci_types
+    from xyzgraph.nci import NCIData
+
+    from xyzrender.nci_filter import filter_ncis, resolve_nci_types
 
     assert resolve_nci_types("hbond") == {"hbond"}
     assert resolve_nci_types("HB") == {"hbond", "hbond_bifurcated", "hb_pi"}
@@ -136,13 +141,24 @@ def test_nci_type_groups_and_exact_names_resolve_distinctly():
     assert resolve_nci_types("hb, ionic") == {"hbond", "hbond_bifurcated", "hb_pi", "ionic"}
     assert resolve_nci_types(True) is None
     assert resolve_nci_types("all") is None
+    assert resolve_nci_types(False) == frozenset()
+    ncis = [NCIData("hbond", (0,), (1,), (), {}, 1.0)]
+    assert filter_ncis(ncis, True) is ncis
+    assert filter_ncis(ncis, False) == []
 
 
 def test_nci_type_selection_rejects_unknown_names():
+    from io import StringIO
+
     from xyzrender.nci_filter import resolve_nci_types
 
     with pytest.raises(ValueError, match="Unknown NCI type or group 'dispersion'"):
         resolve_nci_types("dispersion")
+
+    source = StringIO("2\n\nN 0 0 0\nN 0 0 1.1\n")
+    with pytest.raises(ValueError, match="Unknown NCI type or group 'dispersion'"):
+        load(source, nci_detect="dispersion")
+    assert source.tell() == 0
 
 
 def test_render_detect_nci_filters_without_mutating_molecule():
@@ -192,6 +208,12 @@ def test_load_smiles():
     mol = load("CCO", smiles=True)
     assert isinstance(mol, Molecule)
     assert mol.graph.number_of_nodes() > 0
+
+
+@pytest.mark.parametrize("collection", ["ensemble", "trajectory"])
+def test_load_rejects_smiles_collections(collection):
+    with pytest.raises(ValueError, match=f"{collection} requires a trajectory source, not a SMILES string"):
+        load("CCO", smiles=True, ensemble=collection == "ensemble", trajectory=collection == "trajectory")
 
 
 def test_load_warns_when_mol_frame_is_ignored(caplog):
@@ -723,8 +745,8 @@ def test_stereocenter_hydrogens():
     stereogenic = _tetrahedral_carbon_graph(("H", "F", "Cl", "Br"))
     non_stereogenic = _tetrahedral_carbon_graph(("H", "F", "F", "Br"))
 
-    assert config._stereocenter_hydrogens(stereogenic) == {1}
-    assert config._stereocenter_hydrogens(non_stereogenic) == set()
+    assert _stereocenter_hydrogens(stereogenic) == {1}
+    assert _stereocenter_hydrogens(non_stereogenic) == set()
 
 
 def test_render_wires_stereocenter_hydrogens(monkeypatch):
@@ -1029,13 +1051,35 @@ def test_build_config_returns_render_config():
 # ---------------------------------------------------------------------------
 
 
-def test_measure_all_keys(caffeine):
-    data = measure(caffeine)
-    assert set(data.keys()) == {"distances", "angles", "dihedrals"}
-    # Distances are 3-tuples: (i, j, Å)
-    assert len(data["distances"]) > 0
-    _i, _j, d = data["distances"][0]
-    assert 0.5 < d < 3.5
+def test_measure_all_keys(capsys):
+    from xyzrender.measure import print_measurements
+
+    graph = nx.Graph()
+    positions = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (1, 1, 1)]
+    for node, position in zip([2, 4, 7, 9], positions, strict=True):
+        graph.add_node(node, symbol="C", position=position)
+    graph.add_edges_from([(2, 4), (4, 7), (7, 9)])
+    data = measure(Molecule(graph=graph))
+    assert list(data) == ["distances", "angles", "dihedrals"]
+    assert data["distances"] == [(2, 4, 1.0), (4, 7, 1.0), (7, 9, 1.0)]
+    assert data["angles"] == [(2, 4, 7, 90.0), (4, 7, 9, 90.0)]
+    assert data["dihedrals"] == [(2, 4, 7, 9, -90.0)]
+    expected = (
+        "Bond Distances:\n"
+        "     C3 - C5     1.000Å\n"
+        "     C5 - C8     1.000Å\n"
+        "     C8 - C10    1.000Å\n"
+        "Bond Angles:\n"
+        "     C3 - C5 - C8      90.00°\n"
+        "     C5 - C8 - C10     90.00°\n"
+        "Dihedral Angles:\n"
+        "     C3 - C5 - C8 - C10     -90.00°\n"
+    )
+    for modes in ("ALL", ["d", "A", "t"], ["d", "a", "TOR"], ["d", "a", "dih"]):
+        print_measurements(graph, modes)
+        assert capsys.readouterr().out == expected
+    print_measurements(graph, [])
+    assert capsys.readouterr().out == ""
 
 
 def test_measure_modes_subset(caffeine):
@@ -1043,6 +1087,9 @@ def test_measure_modes_subset(caffeine):
     assert "distances" in data
     assert "angles" in data
     assert "dihedrals" not in data
+    assert measure(caffeine, modes=[]) == {}
+    assert measure(caffeine, modes=["all", "D", "tor", "unknown"]) == {}
+    assert list(measure(caffeine, modes=["t", "d"])) == ["distances", "dihedrals"]
 
 
 def test_measure_distances_only(ethanol):
