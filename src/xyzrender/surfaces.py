@@ -70,6 +70,15 @@ def recompute_surface(surface: BoundSurface, graph: nx.Graph, cfg: RenderConfig,
         recompute_dens(graph, cfg, surface.params, surface.cube, cfg.surface_opacity, cache, _pose=surface.pose)
 
 
+def _prepare_surface_view(mol: Molecule, cfg: RenderConfig, *, tilt_degrees: float | None = None) -> None:
+    """Resolve standalone surface defaults before shared view preparation."""
+    from xyzrender.align import SURFACE_VIEW, prepare_view
+
+    if mol.oriented:
+        cfg.auto_orient = False
+    prepare_view(mol, cfg, SURFACE_VIEW, tilt_degrees=tilt_degrees)
+
+
 def compute_mo_surface(
     mol: Molecule,
     cube: CubeData,
@@ -95,9 +104,7 @@ def compute_mo_surface(
     params:
         MO surface parameters (isovalue, colors, blur, upsampling, flat).
     """
-    from xyzrender.align import SURFACE_VIEW, prepare_view
-
-    prepare_view(mol, cfg, SURFACE_VIEW, tilt_degrees=-30.0)
+    _prepare_surface_view(mol, cfg, tilt_degrees=-30.0)
     _compute_mo_surface(mol, cube, cfg, params)
 
 
@@ -142,9 +149,7 @@ def compute_dens_surface(
     params:
         Density surface parameters (isovalue, color).
     """
-    from xyzrender.align import SURFACE_VIEW, prepare_view
-
-    prepare_view(mol, cfg, SURFACE_VIEW)
+    _prepare_surface_view(mol, cfg)
     _compute_dens_surface(mol, cube, cfg, params)
 
 
@@ -196,9 +201,7 @@ def compute_esp_surface(
     params:
         ESP surface parameters (isovalue of the density isosurface).
     """
-    from xyzrender.align import SURFACE_VIEW, prepare_view
-
-    prepare_view(mol, cfg, SURFACE_VIEW)
+    _prepare_surface_view(mol, cfg)
     _compute_esp_surface(mol, dens_cube, esp_cube, cfg, params)
 
 
@@ -262,9 +265,7 @@ def compute_nci_surface(
     iso_was_explicit:
         Whether the isovalue came from an explicit user override.
     """
-    from xyzrender.align import SURFACE_VIEW, prepare_view
-
-    prepare_view(mol, cfg, SURFACE_VIEW)
+    _prepare_surface_view(mol, cfg)
     _compute_nci_surface(
         mol, dens_cube, grad_cube, cfg, params, surface_mode=surface_mode, iso_was_explicit=iso_was_explicit
     )

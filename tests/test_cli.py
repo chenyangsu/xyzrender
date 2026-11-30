@@ -104,17 +104,32 @@ def test_full_help():
 
 @pytest.mark.skipif(not _CAFFEINE.exists(), reason="fixture not found")
 def test_basic_render(tmp_path):
+    from io import StringIO
+    from xml.etree import ElementTree as ET
+
+    from xyzrender import load, render
+
     out = tmp_path / "test.svg"
     result = _run_cli(str(_CAFFEINE), "-o", str(out))
     assert result.returncode == 0
     assert out.exists()
     assert out.read_text().startswith("<?xml") or out.read_text().startswith("<svg")
 
+    text = "2\n\nN 0 0 0\nN 0 0 1.1\n"
     piped = tmp_path / "piped.svg"
-    result = _run_cli("--no-orient", "--measure", "-o", str(piped), stdin="2\n\nN 0 0 0\nN 0 0 1.1\n")
-    assert result.returncode == 0, result.stderr
-    assert "viewBox=" in piped.read_text()
-    assert result.stdout.splitlines() == ["Bond Distances:", "     N1 - N2     1.100Å"]
+    views = []
+    for orient, flags in [(None, []), (False, ["--no-orient"])]:
+        result = _run_cli(*flags, "--measure", "-o", str(piped), stdin=text)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.splitlines() == ["Bond Distances:", "     N1 - N2     1.100Å"]
+        cli = ET.fromstring(piped.read_text())
+        direct = ET.fromstring(str(render(load(StringIO(text)), orient=orient)))
+        assert cli.attrib["viewBox"] == direct.attrib["viewBox"]
+        actual = [(c.attrib["cx"], c.attrib["cy"]) for c in cli.findall("{*}circle")]
+        expected = [(c.attrib["cx"], c.attrib["cy"]) for c in direct.findall("{*}circle")]
+        assert actual == expected
+        views.append(actual)
+    assert views[0] != views[1]
 
 
 @pytest.mark.parametrize("rebuild", [False, True])
@@ -402,9 +417,22 @@ def test_cjson_camera_used_by_default(tmp_path):
 @pytest.mark.parametrize("flag", ["--orient", "--no-orient"])
 def test_explicit_orient_flags_override_cjson_camera(tmp_path, flag):
     """Both --orient (PCA) and --no-orient (raw coords) beat a saved camera."""
-    result = _run_cli(str(_STRUCTURES / "coronene_colors.cjson"), flag, "-o", str(tmp_path / "out.svg"))
+    from xml.etree import ElementTree as ET
+
+    from xyzrender import load, render
+
+    source = _STRUCTURES / "coronene_colors.cjson"
+    output = tmp_path / "out.svg"
+    result = _run_cli(str(source), flag, "-o", str(output))
     assert result.returncode == 0
     assert "Applied saved camera orientation" not in result.stderr
+
+    orient = flag == "--orient"
+    expected = ET.fromstring(str(render(load(source, camera=False), orient=orient)))
+    positions = [(c.attrib["cx"], c.attrib["cy"], c.attrib["r"]) for c in expected.findall("{*}circle")]
+    for actual in [ET.fromstring(output.read_text()), ET.fromstring(str(render(source, orient=orient)))]:
+        assert actual.attrib["viewBox"] == expected.attrib["viewBox"]
+        assert [(c.attrib["cx"], c.attrib["cy"], c.attrib["r"]) for c in actual.findall("{*}circle")] == positions
 
 
 def test_var_atoms_is_forwarded_to_render_gif(monkeypatch, tmp_path):

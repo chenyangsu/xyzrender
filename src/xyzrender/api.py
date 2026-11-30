@@ -1350,7 +1350,7 @@ def render(
     """
     from xyzrender.renderer import _paint_svg, drawing_scene
 
-    mol = _resolve_render_molecule(molecule, unwrap=unwrap, only=only, exclude=exclude)
+    mol = _resolve_render_molecule(molecule, unwrap=unwrap, only=only, exclude=exclude, camera=orient is None)
 
     active_surfaces = tuple(
         name
@@ -1862,6 +1862,7 @@ def render_gif(
                 vibration_frames=vib_frames,
                 ts_frame=ts_frame,
                 ts_detect=analyse,
+                camera=orient is None,
             )
     elif gif_trj:
         if isinstance(molecule, Molecule):
@@ -1899,7 +1900,12 @@ def render_gif(
                     mol._trajectory_reference_idx = trj_reference_frame
         else:
             mol = load(
-                molecule, trajectory=True, var_atoms=var_atoms, reference_frame=trj_reference_frame, unwrap=unwrap
+                molecule,
+                trajectory=True,
+                var_atoms=var_atoms,
+                reference_frame=trj_reference_frame,
+                unwrap=unwrap,
+                camera=orient is None,
             )
         trajectory_reference = mol._trajectory_reference_idx
         trajectory_sources = mol._trajectory_sources
@@ -1909,7 +1915,7 @@ def render_gif(
         if annotation_graph is None and reference_graph is None:
             annotation_graph = mol.graph
     else:
-        mol = _resolve_render_molecule(molecule, unwrap=unwrap, only=only, exclude=exclude)
+        mol = _resolve_render_molecule(molecule, unwrap=unwrap, only=only, exclude=exclude, camera=orient is None)
 
     cfg = _prepare_source_style(
         config,
@@ -2569,9 +2575,18 @@ def _resolve_render_molecule(
     unwrap: bool,
     only: _AtomSelector | list[_AtomSelector] | None = None,
     exclude: _AtomSelector | list[_AtomSelector] | None = None,
+    camera: bool = True,
 ) -> Molecule:
-    """Return owned working geometry with source selection already applied."""
-    mol = _prepare_model(molecule, unwrap=unwrap) if isinstance(molecule, Molecule) else load(molecule, unwrap=unwrap)
+    """Own selected geometry; file inputs admit a camera only when requested.
+
+    Already loaded models retain their admitted axes. Rendering resolves any
+    new automatic-view request after source selection and style binding.
+    """
+    mol = (
+        _prepare_model(molecule, unwrap=unwrap)
+        if isinstance(molecule, Molecule)
+        else load(molecule, unwrap=unwrap, camera=camera)
+    )
     if only is not None or exclude is not None:
         mol = _filter_molecule_atoms(mol, only=only, exclude=exclude)
     else:
